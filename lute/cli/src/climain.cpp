@@ -60,6 +60,7 @@ Run Options (when using 'run' or no command):
 Check Options:
 	lute check <file1.luau> [file2.luau...]
 		Performs a type check on the specified files.
+		Skips paths matched by lute.check.ignores in .config.luau.
 
 Compile Options:
 	lute compile <entry.luau> [--output <executable>]
@@ -129,6 +130,9 @@ Check Options:
 	-j<N>         Type check with N threads.
 		Defaults to the number of hardware threads, up to 8.
 	-h, --help    Display this usage message.
+
+Paths matched by lute.check.ignores in .config.luau are not type checked.
+Globs use gitignore syntax and are relative to the config file.
 )";
 
 static const char* COMPILE_HELP_STRING = R"(Usage: lute compile <entry.luau> [options]

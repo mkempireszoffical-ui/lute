@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 static void report(const char* name, const Luau::Location& loc, const char* type, const char* message, LuteReporter& reporter)
@@ -128,13 +129,380 @@ struct DefinitionEntry
     }
 };
 
-static Lute::Result<std::vector<DefinitionEntry>> extractDefinitionEntries(const Luau::ConfigTable& configTable, const std::string& configDir)
+// Gitignore-style globs, matching lute/cli/commands/lib/parseIgnores.luau.
+struct GlobPattern
 {
-    using Result = Lute::Result<std::vector<DefinitionEntry>>;
+    enum class PieceKind
+    {
+        Any,     // **
+        Segment, // *
+        Char,    // ?
+        Lit,
+    };
+
+    struct Piece
+    {
+        PieceKind kind;
+        char lit = 0;
+    };
+
+    std::vector<Piece> pieces;
+    bool endAnchored = true;
+    bool matchAnywhere = false;
+    bool onlyDirectories = false;
+};
+
+struct IgnoreData
+{
+    std::string root;
+    std::vector<GlobPattern> ignores;
+    std::vector<GlobPattern> whitelists;
+};
+
+struct CheckConfig
+{
+    std::vector<DefinitionEntry> definitions;
+    std::optional<IgnoreData> ignores;
+};
+
+static std::string trimCopy(std::string_view text)
+{
+    auto isSpace = [](unsigned char c)
+    {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+    };
+
+    size_t begin = 0;
+    while (begin < text.size() && isSpace(static_cast<unsigned char>(text[begin])))
+        begin++;
+
+    size_t end = text.size();
+    while (end > begin && isSpace(static_cast<unsigned char>(text[end - 1])))
+        end--;
+
+    return std::string(text.substr(begin, end - begin));
+}
+
+static std::string absolutePath(const std::string& path)
+{
+    std::string normalized = normalizePath(path);
+    if (isAbsolutePath(normalized))
+        return normalized;
+
+    if (std::optional<std::string> cwd = getCurrentWorkingDirectory())
+        return normalizePath(joinPaths(*cwd, normalized));
+
+    return normalized;
+}
+
+static std::vector<std::string> pathComponents(const std::string& normalized)
+{
+    std::vector<std::string> parts;
+    std::string current;
+
+    for (char c : normalized)
+    {
+        if (c == '/')
+        {
+            if (!current.empty() && current != ".")
+                parts.push_back(std::move(current));
+            current.clear();
+        }
+        else
+        {
+            current.push_back(c);
+        }
+    }
+
+    if (!current.empty() && current != ".")
+        parts.push_back(std::move(current));
+
+    return parts;
+}
+
+static std::string relativeTo(const std::string& fromDir, const std::string& toPath)
+{
+    const std::vector<std::string> from = pathComponents(absolutePath(fromDir));
+    const std::vector<std::string> to = pathComponents(absolutePath(toPath));
+
+    size_t common = 0;
+    while (common < from.size() && common < to.size() && from[common] == to[common])
+        common++;
+
+    std::string relative;
+    for (size_t i = common; i < from.size(); i++)
+    {
+        if (!relative.empty())
+            relative += '/';
+        relative += "..";
+    }
+
+    for (size_t i = common; i < to.size(); i++)
+    {
+        if (!relative.empty())
+            relative += '/';
+        relative += to[i];
+    }
+
+    if (relative.empty())
+        return ".";
+
+    return relative;
+}
+
+static GlobPattern parseGlob(std::string glob)
+{
+    GlobPattern pattern;
+
+    if (!glob.empty() && (glob.back() == '/' || glob.back() == '\\'))
+    {
+        pattern.onlyDirectories = true;
+        glob.pop_back();
+    }
+
+    const bool hasSlash = glob.find_first_of("\\/") != std::string::npos;
+    size_t idx = 0;
+    if (hasSlash)
+    {
+        if (glob.size() >= 2 && glob[0] == '.' && (glob[1] == '/' || glob[1] == '\\'))
+            idx = 2;
+        else if (!glob.empty() && (glob[0] == '/' || glob[0] == '\\' || glob[0] == '.'))
+            idx = 1;
+    }
+    else
+    {
+        pattern.matchAnywhere = true;
+    }
+
+    pattern.endAnchored = glob.size() < 2 || glob[glob.size() - 2] != '*' || glob[glob.size() - 1] != '*';
+
+    auto add = [&pattern](GlobPattern::PieceKind kind, char lit = 0)
+    {
+        pattern.pieces.push_back(GlobPattern::Piece{kind, lit});
+    };
+
+    while (idx < glob.size())
+    {
+        const char c = glob[idx];
+        if (c == '*')
+        {
+            if (idx + 1 < glob.size() && glob[idx + 1] == '*')
+            {
+                const bool slashAfter = idx + 2 < glob.size() && (glob[idx + 2] == '/' || glob[idx + 2] == '\\');
+                if (idx == 0 && slashAfter && pattern.matchAnywhere)
+                {
+                    idx += 2;
+                    continue;
+                }
+
+                add(GlobPattern::PieceKind::Any);
+                idx += slashAfter ? 3 : 2;
+            }
+            else
+            {
+                add(GlobPattern::PieceKind::Segment);
+                idx++;
+            }
+        }
+        else if (c == '?')
+        {
+            add(GlobPattern::PieceKind::Char);
+            idx++;
+        }
+        else if (c == '/' || c == '\\')
+        {
+            add(GlobPattern::PieceKind::Lit, '/');
+            idx++;
+        }
+        else
+        {
+            add(GlobPattern::PieceKind::Lit, c);
+            idx++;
+        }
+    }
+
+    return pattern;
+}
+
+static bool matchFrom(const std::vector<GlobPattern::Piece>& pieces, size_t pieceIndex, std::string_view text, size_t textIndex, bool endAnchored)
+{
+    if (pieceIndex == pieces.size())
+        return !endAnchored || textIndex == text.size();
+
+    const GlobPattern::Piece& piece = pieces[pieceIndex];
+    switch (piece.kind)
+    {
+    case GlobPattern::PieceKind::Any:
+        for (size_t k = text.size() + 1; k-- > textIndex;)
+        {
+            if (matchFrom(pieces, pieceIndex + 1, text, k, endAnchored))
+                return true;
+        }
+        return false;
+    case GlobPattern::PieceKind::Segment:
+    {
+        size_t end = textIndex;
+        while (end < text.size() && text[end] != '/')
+            end++;
+
+        for (size_t k = end + 1; k-- > textIndex;)
+        {
+            if (matchFrom(pieces, pieceIndex + 1, text, k, endAnchored))
+                return true;
+        }
+        return false;
+    }
+    case GlobPattern::PieceKind::Char:
+        if (textIndex < text.size() && text[textIndex] != '/')
+            return matchFrom(pieces, pieceIndex + 1, text, textIndex + 1, endAnchored);
+        return false;
+    case GlobPattern::PieceKind::Lit:
+        if (textIndex < text.size() && text[textIndex] == piece.lit)
+            return matchFrom(pieces, pieceIndex + 1, text, textIndex + 1, endAnchored);
+        return false;
+    }
+
+    return false;
+}
+
+static bool matchAt(const GlobPattern& glob, std::string_view text, size_t start)
+{
+    return matchFrom(glob.pieces, 0, text, start, glob.endAnchored);
+}
+
+static bool matchesGlob(const GlobPattern& glob, std::string_view path, bool isDirectory)
+{
+    if (glob.onlyDirectories && !isDirectory)
+        return false;
+
+    if (matchAt(glob, path, 0))
+        return true;
+
+    if (!glob.matchAnywhere)
+        return false;
+
+    for (size_t i = 0; i < path.size(); i++)
+    {
+        if (path[i] == '/' && matchAt(glob, path, i + 1))
+            return true;
+    }
+
+    return false;
+}
+
+static IgnoreData parseIgnoreLines(std::string root, const std::vector<std::string>& lines)
+{
+    IgnoreData data;
+    data.root = std::move(root);
+
+    for (const std::string& raw : lines)
+    {
+        std::string line = trimCopy(raw);
+        if (line.empty() || line[0] == '#')
+            continue;
+
+        const bool whitelist = line[0] == '!';
+        if (whitelist)
+            line.erase(line.begin());
+
+        GlobPattern glob = parseGlob(std::move(line));
+        if (whitelist)
+            data.whitelists.push_back(std::move(glob));
+        else
+            data.ignores.push_back(std::move(glob));
+    }
+
+    return data;
+}
+
+static bool isIgnored(const IgnoreData& ignoreData, const std::string& filepath, bool isDirectory)
+{
+    const std::string relative = relativeTo(ignoreData.root, filepath);
+    bool ignored = false;
+
+    for (const GlobPattern& ignore : ignoreData.ignores)
+    {
+        if (matchesGlob(ignore, relative, isDirectory))
+        {
+            ignored = true;
+            break;
+        }
+    }
+
+    if (!ignored)
+        return false;
+
+    for (const GlobPattern& whitelist : ignoreData.whitelists)
+    {
+        if (matchesGlob(whitelist, relative, isDirectory))
+            return false;
+    }
+
+    return true;
+}
+
+static std::vector<std::string> filterIgnored(const std::vector<std::string>& files, const IgnoreData& ignoreData)
+{
+    if (ignoreData.ignores.empty())
+        return files;
+
+    std::vector<std::string> kept;
+    kept.reserve(files.size());
+    for (const std::string& file : files)
+    {
+        if (!isIgnored(ignoreData, file, false))
+            kept.push_back(file);
+    }
+
+    return kept;
+}
+
+static Lute::Result<std::vector<std::string>> readIgnorePatterns(const Luau::ConfigValue& value)
+{
+    using Result = Lute::Result<std::vector<std::string>>;
+
+    const Luau::ConfigTable* ignoresTable = value.get_if<Luau::ConfigTable>();
+    if (!ignoresTable)
+        return Result::failure("configuration value for key \"lute.check.ignores\" must be an array of filepaths");
+
+    std::vector<std::string> lines(ignoresTable->size());
+    std::vector<char> seen(ignoresTable->size(), 0);
+
+    for (const auto& [k, v] : *ignoresTable)
+    {
+        const double* key = k.get_if<double>();
+        if (!key)
+            return Result::failure("configuration value for key \"lute.check.ignores\" must be an array");
+
+        const size_t index = static_cast<size_t>(*key);
+        if (index < 1 || index > ignoresTable->size() || static_cast<double>(index) != *key)
+            return Result::failure("configuration value for key \"lute.check.ignores\" must be an array");
+
+        const std::string* pattern = v.get_if<std::string>();
+        if (!pattern)
+            return Result::failure("configuration values in \"lute.check.ignores\" must be strings");
+
+        lines[index - 1] = *pattern;
+        seen[index - 1] = 1;
+    }
+
+    for (char filled : seen)
+    {
+        if (!filled)
+            return Result::failure("configuration value for key \"lute.check.ignores\" must be an array");
+    }
+
+    return Result::success(std::move(lines));
+}
+
+static Lute::Result<CheckConfig> parseCheckConfig(const Luau::ConfigTable& configTable, const std::string& configDir)
+{
+    using Result = Lute::Result<CheckConfig>;
+    CheckConfig parsed;
 
     auto* luteValue = configTable.find("lute");
     if (!luteValue)
-        return Result::success({});
+        return Result::success(std::move(parsed));
 
     auto* luteTable = luteValue->get_if<Luau::ConfigTable>();
     if (!luteTable)
@@ -142,55 +510,97 @@ static Lute::Result<std::vector<DefinitionEntry>> extractDefinitionEntries(const
 
     auto* checkValue = luteTable->find("check");
     if (!checkValue)
-        return Result::success({});
+        return Result::success(std::move(parsed));
 
     auto* checkTable = checkValue->get_if<Luau::ConfigTable>();
     if (!checkTable)
         return Result::failure("configuration value for key \"lute.check\" must be a table");
 
-    auto* defsValue = checkTable->find("definitions");
-    if (!defsValue)
-        return Result::success({});
-
-    auto* defsTable = defsValue->get_if<Luau::ConfigTable>();
-    if (!defsTable)
-        return Result::failure("configuration value for key \"lute.check.definitions\" must be a table");
-
-    std::vector<DefinitionEntry> entries;
-
-    for (const auto& [k, v] : *defsTable)
+    if (auto* defsValue = checkTable->find("definitions"))
     {
-        const std::string* key = k.get_if<std::string>();
-        if (!key)
-            return Result::failure("configuration keys in \"lute.check.definitions\" must be strings");
+        auto* defsTable = defsValue->get_if<Luau::ConfigTable>();
+        if (!defsTable)
+            return Result::failure("configuration value for key \"lute.check.definitions\" must be a table");
 
-        const std::string* value = v.get_if<std::string>();
-        if (!value)
-            return Result::failure("configuration values in \"lute.check.definitions\" must be strings (file paths)");
+        for (const auto& [k, v] : *defsTable)
+        {
+            const std::string* key = k.get_if<std::string>();
+            if (!key)
+                return Result::failure("configuration keys in \"lute.check.definitions\" must be strings");
 
-        entries.emplace_back(*key, normalizePath(joinPaths(configDir, *value)));
+            const std::string* value = v.get_if<std::string>();
+            if (!value)
+                return Result::failure("configuration values in \"lute.check.definitions\" must be strings (file paths)");
+
+            parsed.definitions.emplace_back(*key, normalizePath(joinPaths(configDir, *value)));
+        }
     }
 
-    return Result::success(std::move(entries));
+    if (auto* ignoresValue = checkTable->find("ignores"))
+    {
+        Lute::Result<std::vector<std::string>> patterns = readIgnorePatterns(*ignoresValue);
+        if (!patterns.ok())
+            return Result::failure(patterns.error());
+
+        parsed.ignores = parseIgnoreLines(configDir, patterns.value());
+    }
+
+    return Result::success(std::move(parsed));
 }
 
-static Lute::Result<std::vector<DefinitionEntry>> findDefinitions(const std::optional<std::string>& configPathOverride)
+// nullopt means the file was missing. A failure means the file was read and rejected.
+static Lute::Result<std::optional<CheckConfig>> readCheckConfigFile(const std::string& path, const std::string& configDir)
 {
-    using Result = Lute::Result<std::vector<DefinitionEntry>>;
+    using Result = Lute::Result<std::optional<CheckConfig>>;
+
+    std::optional<std::string> contents = readFile(path);
+    if (!contents)
+        return Result::success(std::nullopt);
+
+    std::string parseError;
+    std::optional<Luau::ConfigTable> configTable = Luau::extractConfig(*contents, {}, &parseError);
+    if (!configTable)
+        return Result::failure(std::move(parseError));
+
+    Lute::Result<CheckConfig> parsed = parseCheckConfig(*configTable, configDir);
+    if (!parsed.ok())
+        return Result::failure(parsed.error());
+
+    return Result::success(std::optional<CheckConfig>(parsed.value()));
+}
+
+static Lute::Result<CheckConfig> loadCheckConfig(const std::optional<std::string>& configPathOverride)
+{
+    using Result = Lute::Result<CheckConfig>;
+
+    CheckConfig merged;
+    bool haveDefinitions = false;
+    bool haveIgnores = false;
+
+    auto absorb = [&](const CheckConfig& parsed)
+    {
+        if (!haveDefinitions && !parsed.definitions.empty())
+        {
+            merged.definitions = parsed.definitions;
+            haveDefinitions = true;
+        }
+        if (!haveIgnores && parsed.ignores.has_value())
+        {
+            merged.ignores = parsed.ignores;
+            haveIgnores = true;
+        }
+    };
 
     if (configPathOverride)
     {
-        std::optional<std::string> contents = readFile(*configPathOverride);
-        if (!contents)
-            return Result::success({});
-
-        std::string parseError;
-        std::optional<Luau::ConfigTable> configTable = Luau::extractConfig(*contents, {}, &parseError);
-        if (!configTable)
-            return Result::failure(std::move(parseError));
-
         std::optional<std::string> configDir = getParentPath(*configPathOverride);
-        return extractDefinitionEntries(*configTable, configDir.value_or(""));
+        Lute::Result<std::optional<CheckConfig>> read = readCheckConfigFile(*configPathOverride, configDir.value_or(""));
+        if (!read.ok())
+            return Result::failure(read.error());
+        if (read.value())
+            absorb(*read.value());
+
+        return Result::success(std::move(merged));
     }
 
     for (auto dir = getCurrentWorkingDirectory(); dir; dir = getParentPath(*dir))
@@ -199,22 +609,16 @@ static Lute::Result<std::vector<DefinitionEntry>> findDefinitions(const std::opt
         if (!isFile(candidate))
             continue;
 
-        std::optional<std::string> contents = readFile(candidate);
-        if (!contents)
-            continue;
-
-        std::string parseError;
-        std::optional<Luau::ConfigTable> configTable = Luau::extractConfig(*contents, {}, &parseError);
-        if (!configTable)
-            return Result::failure(std::move(parseError));
-
-        auto result = extractDefinitionEntries(*configTable, *dir);
-        if (!result.ok())
-            return Result::failure(result.error());
-        if (!result.value().empty())
-            return result;
+        Lute::Result<std::optional<CheckConfig>> read = readCheckConfigFile(candidate, *dir);
+        if (!read.ok())
+            return Result::failure(read.error());
+        if (read.value())
+            absorb(*read.value());
+        if (haveDefinitions && haveIgnores)
+            break;
     }
-    return Result::success({});
+
+    return Result::success(std::move(merged));
 }
 
 static int loadDefinitions(const std::vector<DefinitionEntry>& entries, Luau::Frontend& frontend, LuteReporter& reporter)
@@ -279,16 +683,8 @@ static int loadDefinitions(const std::vector<DefinitionEntry>& entries, Luau::Fr
     return failures;
 }
 
-static int loadTypeDefinitions(Luau::Frontend& frontend, LuteReporter& reporter, std::optional<std::string> configPathOverride)
+static int loadTypeDefinitions(const std::vector<DefinitionEntry>& entries, Luau::Frontend& frontend, LuteReporter& reporter)
 {
-    auto definitions = findDefinitions(configPathOverride);
-    if (!definitions.ok())
-    {
-        reporter.formatError("%s\n", definitions.error().c_str());
-        return 1;
-    }
-
-    const std::vector<DefinitionEntry>& entries = definitions.value();
     if (!entries.empty())
     {
         if (int defFailures = loadDefinitions(entries, frontend, reporter); defFailures > 0)
@@ -387,6 +783,16 @@ int typecheck(
         return 1;
     }
 
+    Lute::Result<CheckConfig> settings = loadCheckConfig(configPathOverride);
+    if (!settings.ok())
+    {
+        reporter.formatError("%s\n", settings.error().c_str());
+        return 1;
+    }
+
+    if (settings.value().ignores)
+        sourceFiles = filterIgnored(sourceFiles, *settings.value().ignores);
+
     Luau::Mode mode = Luau::Mode::Strict;
     std::string basePath = "";
 
@@ -397,11 +803,14 @@ int typecheck(
     Luau::Frontend frontend(Luau::SolverMode::New, &fileResolver, &configResolver, frontendOptions);
 
     Luau::registerBuiltinGlobals(frontend, frontend.globals);
-    int definitionFailures = loadTypeDefinitions(frontend, reporter, configPathOverride);
+    int definitionFailures = loadTypeDefinitions(settings.value().definitions, frontend, reporter);
     Luau::freeze(frontend.globals.globalTypes);
 
     if (definitionFailures > 0)
         return 1;
+
+    if (sourceFiles.empty())
+        return 0;
 
     for (const std::string& path : sourceFiles)
         frontend.queueModuleCheck(path);
